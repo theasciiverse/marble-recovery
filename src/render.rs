@@ -5,17 +5,54 @@
 //!   2x2 per world pixel). Each dot is ray-tested against a real sphere, so they shade,
 //!   roll, and hide behind walls and each other.
 //!
+//! That is the Classic picture. In the Smooth one the world is the same to the pixel,
+//! and the round things are sampled 4x6 per cell and drawn with blocks, sextants and
+//! diagonal wedges (`mosaic.rs`), which gives them a clean edge.
+//!
 //! Projection (pixel space, `s` = zoom): px = (x - y)·2s, py = (x + y)·s - z·2s.
 //! The view direction is then (1, 1, 1), so depth (larger = nearer) is x + y + z.
 
 use crate::game::{Eater, Game, Marble, State, BULLY_RADIUS, EATER_RADIUS, RADIUS, SLIME_LIMIT};
 use crate::level::{Face, Kind, Theme, Tide};
 use crate::math::V3;
+use crate::mosaic;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 
 type Rgb = [f32; 3];
+
+/// How round things are drawn: the Options menu's Picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Smooth,
+    Classic,
+}
+
+impl Look {
+    pub fn name(self) -> &'static str {
+        match self {
+            Look::Smooth => "smooth",
+            Look::Classic => "classic",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Look> {
+        [Look::Smooth, Look::Classic].into_iter().find(|l| l.name() == s)
+    }
+
+    pub fn other(self) -> Look {
+        if self == Look::Smooth { Look::Classic } else { Look::Smooth }
+    }
+
+    /// Dots per cell, across and down.
+    fn dots(self) -> (usize, usize) {
+        match self {
+            Look::Smooth => (mosaic::SX, mosaic::SY),
+            Look::Classic => (2, 4),
+        }
+    }
+}
 
 /// The colours that change with the act.
 struct Palette {
@@ -225,7 +262,7 @@ fn surface_colour(face: Face, w: V3, t: f32, tide: &Tide, pal: &Palette) -> Rgb 
     }
 }
 
-/// One Braille dot of a round thing: its depth, colour, and whether it is drawn
+/// One dot (Braille dot or mosaic sample) of a round thing: its depth, colour, and whether it is drawn
 /// (`lit`) or is a dark part of the body (band, mouth) that still covers the cell.
 #[derive(Clone, Copy)]
 struct Dot {
@@ -234,29 +271,94 @@ struct Dot {
     lit: bool,
 }
 
+impl Dot {
+    fn shown(&self) -> Rgb {
+        if self.lit { self.col } else { mix(self.col, MARBLE_DARK, 0.75) }
+    }
+}
+
 struct DotLayer {
     cols: usize,
     rows: usize,
+    /// Dots per cell, across and down.
+    nx: usize,
+    ny: usize,
     dots: Vec<Option<Dot>>,
+    /// Cells with any dot in them.
+    touched: Vec<bool>,
 }
 
 impl DotLayer {
+    fn new(cols: usize, rows: usize, look: Look) -> DotLayer {
+        let (nx, ny) = look.dots();
+        DotLayer { cols, rows, nx, ny, dots: vec![None; cols * nx * rows * ny], touched: vec![false; cols * rows] }
+    }
+
     fn put(&mut self, dx: usize, dy: usize, d: Dot) {
-        if dx >= self.cols * 2 || dy >= self.rows * 4 {
+        if dx >= self.cols * self.nx || dy >= self.rows * self.ny {
             return;
         }
-        let slot = &mut self.dots[dy * self.cols * 2 + dx];
+        self.touched[dy / self.ny * self.cols + dx / self.nx] = true;
+        let slot = &mut self.dots[dy * self.cols * self.nx + dx];
         if slot.is_none_or(|o| d.depth > o.depth) {
             *slot = Some(d);
         }
     }
 
+    /// The Smooth picture's cell: inside a round thing, whichever character fits its
+    /// shading best; on the rim, the character nearest its outline, in its own mean
+    /// colour over the world's, so the two never smudge into each other.
+    fn mosaic(&self, c: usize, r: usize, top: Rgb, bot: Rgb) -> Option<(char, Rgb, Rgb)> {
+        if !self.touched[r * self.cols + c] {
+            return None;
+        }
+        let mut mask = 0u32;
+        let (mut ball, mut world) = ([0.0; 3], [0.0; 3]);
+        let mut samples = [(0u8, 0u8, 0u8); mosaic::N];
+        for (i, s) in samples.iter_mut().enumerate() {
+            let (dx, dy) = (i % self.nx, i / self.nx);
+            let (sum, col) = match self.dots[(r * self.ny + dy) * self.cols * self.nx + c * self.nx + dx] {
+                Some(d) => {
+                    mask |= 1 << i;
+                    (&mut ball, d.shown())
+                }
+                None => (&mut world, if dy * 2 < self.ny { top } else { bot }),
+            };
+            *sum = [sum[0] + col[0], sum[1] + col[1], sum[2] + col[2]];
+            *s = (col[0] as u8, col[1] as u8, col[2] as u8);
+        }
+        let rgb = |c: (u8, u8, u8)| [c.0 as f32, c.1 as f32, c.2 as f32];
+        let n = mask.count_ones() as usize;
+        if n == mosaic::N {
+            let (ch, fg, bg) = mosaic::best(&samples);
+            return Some((ch, rgb(fg), rgb(bg)));
+        }
+        let (ch, swapped) = mosaic::nearest(mask)?;
+        let (fg, bg) = (shade(ball, 1.0 / n as f32), shade(world, 1.0 / (mosaic::N - n) as f32));
+        // a sliver of rim is not worth it where the world changes color inside the cell:
+        // one background for both halves would smudge that edge
+        let err = |i: usize, c: Rgb| {
+            let s = rgb(samples[i]);
+            (0..3).map(|k| (s[k] - c[k]).powi(2)).sum::<f32>()
+        };
+        let drawn: f32 = (0..mosaic::N).map(|i| err(i, if mask & (1 << i) != 0 { fg } else { bg })).sum();
+        let bare: f32 = (0..mosaic::N).map(|i| err(i, if i < mosaic::N / 2 { top } else { bot })).sum();
+        if bare < drawn {
+            return None;
+        }
+        Some(if swapped { (ch, bg, fg) } else { (ch, fg, bg) })
+    }
+
+    /// The Classic picture's cell.
     fn cell(&self, c: usize, r: usize) -> Option<DotCell> {
+        if !self.touched[r * self.cols + c] {
+            return None;
+        }
         let mut dc = DotCell::default();
         for dy in 0..4 {
             for dx in 0..2 {
                 if let Some(d) = self.dots[(r * 4 + dy) * self.cols * 2 + c * 2 + dx] {
-                    dc.set(dx, dy, d.col, d.lit);
+                    dc.set(dx, dy, d.shown());
                 }
             }
         }
@@ -265,7 +367,7 @@ impl DotLayer {
 }
 
 /// Render the whole game into `buf` within `area`, with the ghost of a best run if given.
-pub fn draw(game: &Game, view: &View, ghost: Option<&Marble>, area: Rect, buf: &mut Buffer) {
+pub fn draw(game: &Game, view: &View, look: Look, ghost: Option<&Marble>, area: Rect, buf: &mut Buffer) {
     let (w, h) = (area.width as usize, area.height as usize * 2);
     if w == 0 || h == 0 {
         return;
@@ -350,7 +452,7 @@ pub fn draw(game: &Game, view: &View, ghost: Option<&Marble>, area: Rect, buf: &
     // 3. the dot layer
     let cols = area.width as usize;
     let rows = area.height as usize;
-    let mut layer = DotLayer { cols, rows, dots: vec![None; cols * 2 * rows * 4] };
+    let mut layer = DotLayer::new(cols, rows, look);
     let lt = light();
     let half = (lt + V3::new(1.0, 1.0, 1.0).norm()).norm();
     let lit = |base: Rgb, n: V3, gloss: f32| {
@@ -391,13 +493,22 @@ pub fn draw(game: &Game, view: &View, ghost: Option<&Marble>, area: Rect, buf: &
     }
     for p in &game.particles {
         let (x, y) = view.proj(p.pos);
-        let (dx, dy) = (((x + ox) * 2.0).floor(), ((y + oy) * 2.0).floor());
+        let (dx, dy) = (((x + ox) * layer.nx as f32).floor(), ((y + oy) * layer.ny as f32 / 2.0).floor());
         if dx < 0.0 || dy < 0.0 {
             continue;
         }
         let col = if p.slime { SLIME } else { MARBLE };
         let d = Dot { depth: p.pos.x + p.pos.y + p.pos.z, col: shade(col, 0.6 + 0.6 * p.life.min(1.0)), lit: true };
-        layer.put(dx as usize, dy as usize, d);
+        let (dx, dy) = (dx as usize, dy as usize);
+        match look {
+            Look::Classic => layer.put(dx, dy, d),
+            // one sample is too little to show: a shard is a 2x2 sextant block
+            Look::Smooth => {
+                for i in 0..4 {
+                    layer.put((dx & !1) + i % 2, (dy & !1) + i / 2, d);
+                }
+            }
+        }
     }
 
     // 4. compose
@@ -406,8 +517,11 @@ pub fn draw(game: &Game, view: &View, ghost: Option<&Marble>, area: Rect, buf: &
             let top = px[(r * 2) * w + c].col;
             let bot = px[(r * 2 + 1) * w + c].col;
             let Some(cell) = buf.cell_mut((area.x + c as u16, area.y + r as u16)) else { continue };
-            if let Some(dc) = layer.cell(c, r) {
-                let (sym, fg, bg) = dc.resolve(top, bot);
+            let round = match look {
+                Look::Smooth => layer.mosaic(c, r, top, bot),
+                Look::Classic => layer.cell(c, r).map(|dc| dc.resolve(top, bot)),
+            };
+            if let Some((sym, fg, bg)) = round {
                 cell.set_char(sym).set_fg(to_color(fg)).set_bg(to_color(bg));
             } else {
                 let (t, b) = (to_color(top), to_color(bot));
@@ -455,20 +569,22 @@ fn gulper_dot(e: &Eater, n: V3, clock: f32, lit: &impl Fn(Rgb, V3, f32) -> Rgb) 
 #[allow(clippy::too_many_arguments)]
 fn sphere(view: &View, (ox, oy): (f32, f32), px: &[Px], w: usize, layer: &mut DotLayer, c: V3, r: f32, xray: bool, surface: impl Fn(V3) -> (Rgb, bool)) {
     let s = view.scale;
+    // dots per world pixel
+    let (kx, ky) = (layer.nx as f32, layer.ny as f32 / 2.0);
     let (cx, cy) = view.proj(c);
     let (cx, cy) = (cx + ox, cy + oy);
     let reach = r * 3.0 * s + 2.0;
     let u = V3::new(1.0, 1.0, 1.0);
     let uu = u.dot(u);
-    let x0 = ((cx - reach) * 2.0).floor().max(0.0) as usize;
-    let x1 = ((cx + reach) * 2.0).ceil().clamp(0.0, layer.cols as f32 * 2.0) as usize;
-    let y0 = ((cy - reach) * 2.0).floor().max(0.0) as usize;
-    let y1 = ((cy + reach) * 2.0).ceil().clamp(0.0, layer.rows as f32 * 4.0) as usize;
+    let x0 = ((cx - reach) * kx).floor().max(0.0) as usize;
+    let x1 = ((cx + reach) * kx).ceil().clamp(0.0, (layer.cols * layer.nx) as f32) as usize;
+    let y0 = ((cy - reach) * ky).floor().max(0.0) as usize;
+    let y1 = ((cy + reach) * ky).ceil().clamp(0.0, (layer.rows * layer.ny) as f32) as usize;
     for dy in y0..y1 {
         for dx in x0..x1 {
             // dot centre back into world space: the line of points that project here
-            let sx = (dx as f32 + 0.5) / 2.0 - ox;
-            let sy = (dy as f32 + 0.5) / 2.0 - oy;
+            let sx = (dx as f32 + 0.5) / kx - ox;
+            let sy = (dy as f32 + 0.5) / ky - oy;
             let (a, b) = (sx / (2.0 * s), sy / s);
             let p0 = V3::new((a + b) / 2.0, (b - a) / 2.0, 0.0);
             let rel = c - p0;
@@ -481,7 +597,7 @@ fn sphere(view: &View, (ox, oy): (f32, f32), px: &[Px], w: usize, layer: &mut Do
             let t_front = t + (r * r - d2).sqrt() / uu.sqrt();
             let hit = p0 + u * t_front;
             let depth = hit.x + hit.y + hit.z;
-            if depth < px[(dy / 2) * w + dx / 2].depth - 0.02 {
+            if depth < px[dy * 2 / layer.ny * w + dx / layer.nx].depth - 0.02 {
                 // behind the world: hidden, except the outline of an x-rayed sphere, so a
                 // marble behind a wall or a risen piston is never lost from view
                 if xray && d2 > r * r * 0.55 {
@@ -508,7 +624,7 @@ struct DotCell {
 const BRAILLE_BIT: [[u8; 4]; 2] = [[0x01, 0x02, 0x04, 0x40], [0x08, 0x10, 0x20, 0x80]];
 
 impl DotCell {
-    fn set(&mut self, dx: usize, dy: usize, col: Rgb, lit: bool) {
+    fn set(&mut self, dx: usize, dy: usize, col: Rgb) {
         let bit = BRAILLE_BIT[dx][dy];
         if self.bits & bit != 0 {
             return;
@@ -518,7 +634,6 @@ impl DotCell {
         if dy < 2 {
             self.covered_top += 1;
         }
-        let col = if lit { col } else { mix(col, MARBLE_DARK, 0.75) };
         let s = &mut self.sum[dy / 2];
         *s = [s[0] + col[0], s[1] + col[1], s[2] + col[2]];
     }

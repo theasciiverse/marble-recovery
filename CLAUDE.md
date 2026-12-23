@@ -42,7 +42,15 @@ grounded, visually extraordinary in a terminal.
   iso edge runs about 4 cells across per cell down, which `╱`/`╲` cannot draw.
 - **Checker, not grid lines**: thin grid lines alias into a brick pattern at this
   resolution; a half-tile checker reads as the same grid and cannot alias.
-- **Marble**: each Braille dot is ray-tested against the real sphere (lighting,
+- **Two pictures** (`Look` in `render.rs`, Options menu): **Smooth** (default,
+  2026-12-23) and **Classic** (the original look, below). The world is the same to the
+  pixel in both; only round things differ. Smooth samples them 4x6 per cell and draws
+  them with sextants and diagonal wedges (`src/mosaic.rs`, shared with Another Rift):
+  `mosaic::best` inside, `mosaic::nearest` on the rim, where ball and world colors are
+  averaged apart so the edge never smudges. Wedges were tried on the world too and
+  rejected: a 2:1 iso edge falls 1/4 cell per cell and the shallowest wedge 1/3, so
+  long edges wobble.
+- **Marble (Classic)**: each Braille dot is ray-tested against the real sphere (lighting,
   specular, depth test against the world, a rolling band from the marble's
   orientation). Cells it fills become half-blocks shaded per half; rim cells with a
   mostly covered half use `▀`/`▄`, and only sparse corner cells stay Braille (David's
@@ -105,6 +113,8 @@ recovery is a genuinely interesting multiplayer mode.
 - [x] First hazards: slime and gulpers
 - [x] Tidal slime, bullies
 - [x] Moving parts: pistons
+- [x] Options menu (`src/options.rs`, O or pad Select): picture, zoom, ghost; saved in
+      `options.txt` beside the best times. Looks only, never physics.
 - [ ] More hazards: tubes, catapults, sideways-moving platforms
 - [ ] Time limits are generous (60 to 75 s against 8 to 12 s autopilot runs); tune
       once people have played them
@@ -270,8 +280,10 @@ at github.com/theasciiverse/marble-recovery.
 cargo run --release                       # title screen
 cargo run --release -- --level 4          # straight into a level
 cargo test --release                      # levels completable + hazard mechanics
+asciiverse/record-preview.sh              # the catalog preview, played by --demo (autopilot, saves nothing)
 RUST_LOG=debug cargo run --release 2>marble.log
 # a frame as an image plus out.ppm.txt with the frame's text (add --title for the menu,
+# --picture classic for the old look, --options for the menu,
 # --ghost-route R to race a recording of route R, --focus N to centre on gulper N)
 cargo run --release -- --snapshot out.ppm --level 4 --autoplay --secs 6 --size 160x48
 ```

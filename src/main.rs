@@ -1,10 +1,11 @@
 //! Marble Recovery: isometric marble physics in the terminal. Half-block world,
-//! Braille-edged marble, slime and gulpers.
+//! round marble (mosaic or Braille-edged), slime and gulpers.
 //!
 //! Run: `cargo run --release [-- --level N]` (`RUST_LOG=debug ... 2>marble.log` for a
 //! session log). Snapshot without a terminal: `cargo run --release -- --snapshot
-//! out.ppm [--level N] [--size 160x48] [--secs t] [--autoplay [--route R] | --push dx,dy]`
-//! renders one frame as an image.
+//! out.ppm [--picture smooth|classic] [--options] [--level N] [--size 160x48] [--secs t] [--autoplay [--route R] | --push dx,dy]`
+//! renders one frame as an image. `--demo` lets the autopilot play (saving nothing),
+//! for recording the catalog preview.
 
 mod game;
 mod ghost;
@@ -12,6 +13,8 @@ mod input;
 mod level;
 mod levels;
 mod math;
+mod mosaic;
+mod options;
 mod progress;
 mod render;
 
@@ -31,8 +34,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Widget};
 use math::V3;
+use options::Options;
 use progress::Progress;
-use render::View;
+use render::{Look, View};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -106,7 +110,8 @@ fn run() -> io::Result<()> {
     execute!(io::stdout(), EnableMouseCapture)?;
     info!("start: kitty keyboard = {kitty}");
 
-    let direct = std::env::args().any(|a| a == "--level");
+    let demo = std::env::args().any(|a| a == "--demo");
+    let direct = demo || std::env::args().any(|a| a == "--level");
     let mut level_no = start_level();
     let mut game = Game::new(levels::load(level_no));
     let mut screen = if direct {
@@ -121,6 +126,7 @@ fn run() -> io::Result<()> {
     if direct {
         (game, ghost) = fresh(level_no);
     }
+    let mut demo_pilot = demo.then(|| Pilot::new(&game, 0));
     let mut new_best = false;
     // names and acts for the title list, read once
     let names: Vec<(String, Option<String>)> = (0..levels::LEVELS.len())
@@ -130,8 +136,14 @@ fn run() -> io::Result<()> {
         })
         .collect();
     let mut recorded = false;
+    let mut options = Options::load();
+    info!("options: {options:?}");
+    // the highlighted row while the options menu is open
+    let mut menu: Option<usize> = None;
     let mut view = View::new();
+    view.scale = options.zoom;
     let mut input = Input::new(kitty);
+    let mut saved = options;
     let mut acc = 0.0f32;
     let mut last = Instant::now();
     let mut last_log = Instant::now();
@@ -149,7 +161,10 @@ fn run() -> io::Result<()> {
                 _ => {}
             }
         }
-        input.poll_pad();
+        // the demo is for recording: a pad in use elsewhere must not steer it
+        if !demo {
+            input.poll_pad();
+        }
         if input.quit {
             break Ok(());
         }
@@ -157,10 +172,37 @@ fn run() -> io::Result<()> {
         let dt = now.duration_since(last).as_secs_f32().min(0.1);
         last = now;
         if input.zoom != 0 {
-            view.scale = (view.scale + input.zoom as f32).clamp(2.0, 8.0);
-            input.zoom = 0;
-            snap_cam = true;
-            info!("zoom {}", view.scale);
+            options.zoom_by(std::mem::take(&mut input.zoom));
+        }
+        if std::mem::take(&mut input.options) && !matches!(screen, Screen::Card { .. }) {
+            menu = if menu.is_some() { None } else { Some(0) };
+            info!("options menu {}", if menu.is_some() { "open" } else { "closed" });
+            if menu.is_some() && matches!(screen, Screen::Play) && game.state == State::Playing {
+                paused = true; // and still paused when the menu closes
+            }
+        }
+        if let Some(row) = &mut menu {
+            // the menu takes every press; nothing reaches the screen behind it
+            *row = (*row as i32 + std::mem::take(&mut input.menu_moves)).rem_euclid(options::ROWS as i32) as usize;
+            options.change(*row, std::mem::take(&mut input.side_moves));
+            if std::mem::take(&mut input.confirm) {
+                options.next(*row);
+            }
+            input.level_step = 0;
+            input.restart = false;
+            if std::mem::take(&mut input.back) {
+                info!("options menu closed");
+                menu = None;
+            }
+        }
+        input.side_moves = 0;
+        if options != saved {
+            options.save();
+            saved = options;
+            if view.scale != options.zoom {
+                view.scale = options.zoom;
+                snap_cam = true;
+            }
         }
 
         // switching levels (title selection, n/p, or Enter after a win)
@@ -260,6 +302,7 @@ fn run() -> io::Result<()> {
             (game, ghost) = fresh(level_no);
             rec.clear();
             screen = Screen::Play;
+            demo_pilot = demo.then(|| Pilot::new(&game, 0));
             snap_cam = true;
             recorded = false;
             new_best = false;
@@ -277,6 +320,7 @@ fn run() -> io::Result<()> {
             ghost = None;
             if matches!(screen, Screen::Play) {
                 (game, ghost) = fresh(level_no);
+                demo_pilot = demo.then(|| Pilot::new(&game, 0));
             }
             last_state = game.state;
             snap_cam = true;
@@ -294,14 +338,19 @@ fn run() -> io::Result<()> {
         let screen_push = input.push(now, view.marble_cell(&game, world_area));
         // no time builds up while paused or reading a card, or play would start with
         // a burst of catch-up steps
-        acc = if paused || matches!(screen, Screen::Card { .. }) { 0.0 } else { acc + dt };
+        let frozen = paused || (menu.is_some() && matches!(screen, Screen::Play));
+        acc = if frozen || matches!(screen, Screen::Card { .. }) { 0.0 } else { acc + dt };
         while acc >= STEP {
             let push = match &mut screen {
                 Screen::Card { .. } => break,
                 Screen::Title { pilot, .. } => pilot.push(&game),
                 Screen::Play => {
                     // quantized before it reaches the game, so the recording is exact
-                    let q = ghost::quantize(view.screen_to_world(screen_push));
+                    let push = match &mut demo_pilot {
+                        Some(pilot) => pilot.push(&game),
+                        None => view.screen_to_world(screen_push),
+                    };
+                    let q = ghost::quantize(push);
                     if !matches!(game.state, State::Won | State::TimeUp) {
                         rec.push(q);
                     }
@@ -330,7 +379,7 @@ fn run() -> io::Result<()> {
             info!("state {last_state:?} -> {:?}", game.state);
             last_state = game.state;
         }
-        if matches!(screen, Screen::Play) && game.state == State::Won && !recorded {
+        if matches!(screen, Screen::Play) && game.state == State::Won && !recorded && !demo {
             recorded = true;
             new_best = progress.record(levels::id(level_no), game.elapsed);
             if new_best {
@@ -352,15 +401,16 @@ fn run() -> io::Result<()> {
 
         terminal.draw(|f| {
             let area = f.area();
-            let shade = ghost.as_ref().filter(|g| g.running() && g.game.state == State::Playing).map(|g| &g.game.marble);
-            render::draw(&game, &view, shade, area, f.buffer_mut());
+            let shade = ghost.as_ref().filter(|g| options.ghost && g.running() && g.game.state == State::Playing).map(|g| &g.game.marble);
+            render::draw(&game, &view, options.look, shade, area, f.buffer_mut());
             match screen {
+                Screen::Title { .. } if menu.is_some() => {}
                 Screen::Title { .. } => title(&progress, &names, level_no, area, f.buffer_mut()),
                 Screen::Card { ending, typed } => story_card(&card_lines(&game, level_no, ending), typed, ending, area, f.buffer_mut()),
                 Screen::Play => {
                     hud(&game, &input, level_no, new_best, recovered(&progress), area, f.buffer_mut());
-                    if paused {
-                        let msg = " PAUSED · Space or Enter to roll on · Esc menu ";
+                    if paused && menu.is_none() {
+                        let msg = " PAUSED · Space or Enter to roll on · O options · Esc menu ";
                         let w = (msg.chars().count() as u16).min(area.width);
                         let boxed = Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height / 3, width: w, height: 1 };
                         Clear.render(boxed, f.buffer_mut());
@@ -369,6 +419,9 @@ fn run() -> io::Result<()> {
                             .render(boxed, f.buffer_mut());
                     }
                 }
+            }
+            if let Some(row) = menu {
+                options_menu(&options, row, area, f.buffer_mut());
             }
         })?;
     };
@@ -389,11 +442,40 @@ fn recovered(progress: &Progress) -> usize {
 /// A box of lines over the world, cleared first so the half-block cells underneath
 /// cannot bleed their colours into it.
 fn boxed(lines: Vec<Line>, area: Rect, buf: &mut Buffer) {
+    let h = (lines.len() as u16 + 2).min(area.height);
+    boxed_at(lines, area.y + area.height.saturating_sub(h) / 2, area, buf);
+}
+
+/// The options, low on the screen so the marble in the middle shows what they do.
+fn options_menu(options: &Options, selected: usize, area: Rect, buf: &mut Buffer) {
+    let amber = Color::Rgb(255, 176, 0);
+    let grey = Color::Rgb(150, 150, 150);
+    let bg = Style::default().bg(Color::Rgb(0, 0, 0));
+    let mut lines = vec![Line::from(Span::styled("OPTIONS", bg.fg(amber).add_modifier(Modifier::BOLD))), Line::from("")];
+    for (i, (name, value, note)) in options.rows().into_iter().enumerate() {
+        let style = if i == selected {
+            bg.fg(Color::Rgb(0, 0, 0)).bg(amber).add_modifier(Modifier::BOLD)
+        } else {
+            bg.fg(Color::Rgb(220, 220, 220))
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {name:<9}< {value:^7} > "), style),
+            Span::styled(format!("  {note:<33}"), bg.fg(grey)),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled("up/down choose · left/right change · Esc back", bg.fg(grey))));
+    // one row up from the bottom, clear of the help line
+    let y = area.y + area.height.saturating_sub(lines.len() as u16 + 3);
+    boxed_at(lines, y, area, buf);
+}
+
+fn boxed_at(lines: Vec<Line>, y: u16, area: Rect, buf: &mut Buffer) {
     let amber = Color::Rgb(255, 176, 0);
     let bg = Style::default().bg(Color::Rgb(0, 0, 0));
     let w = (lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16 + 6).min(area.width);
     let h = (lines.len() as u16 + 2).min(area.height);
-    let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + area.height.saturating_sub(h) / 2, width: w, height: h };
+    let r = Rect { x: area.x + (area.width - w) / 2, y, width: w, height: h };
     Clear.render(r, buf);
     Paragraph::new(lines)
         .alignment(ratatui::layout::Alignment::Center)
@@ -425,7 +507,7 @@ fn title(progress: &Progress, names: &[(String, Option<String>)], selected: usiz
         lines.push(Line::from(Span::styled(format!(" {} {:>2}  {:<22} best {} ", if sel { '>' } else { ' ' }, i + 1, name, best), style)));
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("up/down choose · Enter play · Esc in a level: back here · q quit", bg.fg(grey))));
+    lines.push(Line::from(Span::styled("up/down choose · Enter play · o options · Esc in a level: back here · q quit", bg.fg(grey))));
     boxed(lines, area, buf);
 }
 
@@ -493,7 +575,7 @@ fn hud(game: &Game, input: &Input, level_no: usize, new_best: bool, recovered: u
     Clear.render(top_row, buf);
     Paragraph::new(top).style(bar).render(top_row, buf);
     let help = format!(
-        " arrows/wasd push · hold mouse button to pull toward pointer · gamepad stick · +/- zoom · space pause · r restart · n/p level · Esc menu · q quit   [{}{}] ",
+        " arrows/wasd push · hold mouse button to pull toward pointer · gamepad stick · +/- zoom · space pause · r restart · n/p level · o options · Esc menu · q quit   [{}{}] ",
         input.keys_note(),
         pad
     );
@@ -577,12 +659,13 @@ fn snapshot(args: &[String], out: &str) -> io::Result<()> {
     // --focus N: centre on gulper N instead of the marble (for art tuning)
     let focus = arg("--focus").and_then(|v| v.parse::<usize>().ok()).and_then(|i| game.eaters.get(i)).map(|e| e.pos);
     view.follow(focus.unwrap_or(cam_target(&game)), 0.0, true);
+    let look = arg("--picture").and_then(|p| Look::from_name(&p)).unwrap_or(Look::Smooth);
     let area = Rect::new(0, 0, cols, rows);
     let mut buf = Buffer::empty(area);
     let t0 = Instant::now();
     let reps = 20;
     for _ in 0..reps {
-        render::draw(&game, &view, ghost.as_ref().map(|g| &g.game.marble), area, &mut buf);
+        render::draw(&game, &view, look, ghost.as_ref().map(|g| &g.game.marble), area, &mut buf);
     }
     eprintln!("draw: {:.2} ms per frame at {cols}x{rows}", t0.elapsed().as_secs_f64() * 1000.0 / reps as f64);
     let input = Input::new(false);
@@ -599,6 +682,9 @@ fn snapshot(args: &[String], out: &str) -> io::Result<()> {
         story_card(&card_lines(&game, level_no, ending), 9999.0, ending, area, &mut buf);
     } else {
         hud(&game, &input, level_no, false, 0, area, &mut buf);
+    }
+    if args.iter().any(|a| a == "--options") {
+        options_menu(&Options { look, zoom: view.scale, ghost: true }, 0, area, &mut buf);
     }
     let m = &game.marble;
     println!(
@@ -641,6 +727,8 @@ fn write_ppm(buf: &Buffer, out: &str) -> io::Result<()> {
                         // a dot is a round-ish blob inside its 4x4 slot, like a real font
                         let (ix, iy) = (x % 4, y % 4);
                         if on && (1..=2).contains(&ix) && (1..=2).contains(&iy) { fg } else { bg }
+                    } else if ('\u{2580}'..='\u{259F}').contains(&sym) || ('\u{1FB00}'..='\u{1FB6F}').contains(&sym) {
+                        if mosaic::covers(sym, (x as f64 + 0.5) / cw as f64, (y as f64 + 0.5) / ch as f64) { fg } else { bg }
                     } else if sym != ' ' {
                         if (2..6).contains(&x) && (4..12).contains(&y) { fg } else { bg }
                     } else {

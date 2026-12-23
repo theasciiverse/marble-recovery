@@ -43,12 +43,17 @@ level).
 | R | restart the level |
 | N / P | next / previous level |
 | + / - | zoom |
+| O | options: picture, zoom, ghost |
 | Esc | back |
 | Q | quit |
 
-Gamepad: the stick rolls.
+Gamepad: the stick rolls, Select opens the options.
 
-Best times and ghosts are saved in `~/.local/share/marble-recovery/`. Session
+The Smooth picture draws the marbles with sextants and diagonal wedges (Unicode's
+Symbols for Legacy Computing). If your font shows gaps or boxes in them, choose
+Classic in the options, which uses only half blocks and Braille.
+
+Best times, ghosts and options are saved in `~/.local/share/marble-recovery/`. Session
 log for bug reports: `RUST_LOG=debug marble-recovery 2>marble.log`
 
 ## Licence

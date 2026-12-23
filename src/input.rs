@@ -100,6 +100,10 @@ pub struct Input {
     pub back: bool,
     /// Up/down presses for menus (+1 = down).
     pub menu_moves: i32,
+    /// Left/right presses for the options menu (+1 = right).
+    pub side_moves: i32,
+    /// O or pad Select: open or close the options.
+    pub options: bool,
     #[cfg(feature = "gamepad")]
     gilrs: Option<gilrs::Gilrs>,
     pub pad_name: Option<String>,
@@ -154,6 +158,8 @@ impl Input {
             confirm: false,
             back: false,
             menu_moves: 0,
+            side_moves: 0,
+            options: false,
             #[cfg(feature = "gamepad")]
             gilrs,
             pad_name,
@@ -174,8 +180,13 @@ impl Input {
         }
         if let Some(d) = dir_of(k.code) {
             self.last_source = Source::Keys;
-            if press && d < 2 {
-                self.menu_moves += if d == 0 { -1 } else { 1 };
+            if press {
+                let step = if d % 2 == 0 { -1 } else { 1 };
+                if d < 2 {
+                    self.menu_moves += step;
+                } else {
+                    self.side_moves += step;
+                }
             }
             if self.exact {
                 self.down[d] = down;
@@ -192,6 +203,7 @@ impl Input {
         match k.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Esc => self.back = true,
+            KeyCode::Char('o') => self.options = true,
             KeyCode::Char('r') => self.restart = true,
             KeyCode::Char('+') | KeyCode::Char('=') => self.zoom += 1,
             KeyCode::Char('-') => self.zoom -= 1,
@@ -243,6 +255,9 @@ impl Input {
                             Button::East => self.back = true,
                             Button::DPadUp => self.menu_moves -= 1,
                             Button::DPadDown => self.menu_moves += 1,
+                            Button::DPadLeft => self.side_moves -= 1,
+                            Button::DPadRight => self.side_moves += 1,
+                            Button::Select => self.options = true,
                             _ => {}
                         }
                     }
