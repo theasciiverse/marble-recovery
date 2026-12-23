@@ -41,6 +41,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(16);
+/// Half the frames in a recording: the website takes no preview over 25 MiB.
+const DEMO_FRAME: Duration = Duration::from_millis(33);
 
 fn main() -> io::Result<()> {
     env_logger::init();
@@ -152,7 +154,7 @@ fn run() -> io::Result<()> {
     let mut paused = false;
 
     let result = loop {
-        let deadline = last + FRAME;
+        let deadline = last + if demo { DEMO_FRAME } else { FRAME };
         while event::poll(deadline.saturating_duration_since(Instant::now()))? {
             match event::read()? {
                 Event::Key(k) => input.on_key(k, Instant::now()),
