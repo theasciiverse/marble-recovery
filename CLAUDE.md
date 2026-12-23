@@ -81,19 +81,6 @@ Marble Recovery inherits the physics-first philosophy and the alien world
 aesthetic. Two-player simultaneous is worth preserving — cooperative marble
 recovery is a genuinely interesting multiplayer mode.
 
-## Rights situation
-
-Marble Madness is Atari — currently Atari SA (French company that purchased
-the Atari name and IP catalog). Complex corporate history but Atari SA has
-been relatively open to retro revival conversations recently.
-
-Mark Cerny designed the original but the IP belongs to Atari, not Cerny.
-However Cerny's involvement as a historical figure is worth acknowledging
-in any outreach — his name attached to the original adds credibility.
-
-Approach Atari SA's licensing department. Frame as a tribute revival on a
-curated terminal gaming platform, non-commercial or revenue-share model.
-
 ## Open questions / next steps
 
 - [x] Isometric grid calibration for terminal cell aspect ratio (half-blocks, see above)
